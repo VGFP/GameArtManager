@@ -193,23 +193,17 @@ namespace GameArtManager.Core
             }
         }
 
-        /// <summary>Best HQ square art: icons first (256px+), then square grids, then a
-        /// portrait cover as last resort (the caller pads covers into square tiles).</summary>
+        /// <summary>Best HQ square art: full-bleed square grids first, then icons (256px+ —
+        /// often a logo on transparency, normalized into an opaque tile by the caller),
+        /// then a portrait cover as last resort (the caller pads covers into square tiles).</summary>
         public async Task<SgdbArt> BestSquareArtAsync(long gameId, Settings settings)
         {
-            try
-            {
-                var icons = await IconsAsync(gameId, settings);
-                var bestIcon = icons.OrderByDescending(a => a.Score).FirstOrDefault();
-                if (bestIcon != null) return bestIcon;
-            }
-            catch (SgdbException)
-            {
-                // fall through to grids
-            }
-
             var squares = await SquareGridsAsync(gameId, settings);
             if (squares.Count > 0) return squares[0];
+
+            var icons = await IconsAsync(gameId, settings);
+            var bestIcon = icons.OrderByDescending(a => a.Score).FirstOrDefault();
+            if (bestIcon != null) return bestIcon;
 
             var covers = await PortraitCoversAsync(gameId, settings);
             return covers.FirstOrDefault();

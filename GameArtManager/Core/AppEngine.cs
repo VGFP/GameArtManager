@@ -290,14 +290,15 @@ namespace GameArtManager.Core
             return await Client.AllArtAsync(gameId, Settings);
         }
 
-        /// <summary>Tile art for the picker: HQ icons first, then square grids; when a
-        /// game has neither, its portrait covers (applied as padded tiles).</summary>
+        /// <summary>Tile art for the picker: full-bleed square grids first, then HQ icons
+        /// (often a logo on transparency / rounded corners — normalized into opaque tiles
+        /// when applied); when a game has neither, its portrait covers (padded tiles).</summary>
         public async Task<List<SgdbArt>> LoadTileArtAsync(long gameId)
         {
             EnsureMatcher();
             var tiles = new List<SgdbArt>();
-            tiles.AddRange((await Client.IconsAsync(gameId, Settings)).OrderByDescending(a => a.Score));
             tiles.AddRange(await Client.SquareGridsAsync(gameId, Settings));
+            tiles.AddRange((await Client.IconsAsync(gameId, Settings)).OrderByDescending(a => a.Score));
             if (tiles.Count == 0)
                 tiles.AddRange(await Client.PortraitCoversAsync(gameId, Settings));
             return tiles;

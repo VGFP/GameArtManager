@@ -77,14 +77,27 @@ namespace GameArtManager.Core
             return ConvertToPng(await DownloadAsync(url), maxSide);
         }
 
-        /// <summary>Download and normalize into a SQUARE png tile: square sources pass
-        /// through; non-square art (covers, landscape grids) is placed on a blurred,
-        /// zoomed copy of itself so the Xbox app never stretches the art.</summary>
+        /// <summary>Download and normalize into an opaque, full-bleed SQUARE png tile
+        /// (see <see cref="ConvertToSquarePng"/>).</summary>
         public static async Task<byte[]> DownloadSquarePngAsync(string url, int maxSide = 1024)
         {
             return ConvertToSquarePng(await DownloadAsync(url), maxSide);
         }
 
+        private const byte OpaqueAlpha = 250;   // "solid" pixel
+        private const byte VisibleAlpha = 16;   // anything fainter counts as empty
+
+        /// <summary>
+        /// Normalize any art into an opaque, edge-to-edge square tile. The Xbox app
+        /// rounds tile corners itself, so the tile must have NO transparency:
+        /// - transparent padding around the art is trimmed away;
+        /// - art that already fills its box but has baked-in rounded corners is cropped
+        ///   inward just past the corner curve, so the corners become real art;
+        /// - icons that are just a logo on transparency are centered on a solid
+        ///   background contrasting with the logo;
+        /// - non-square art (covers, landscape grids) is fit onto a blurred, zoomed copy
+        ///   of itself so the Xbox app never stretches it.
+        /// </summary>
         public static byte[] ConvertToSquarePng(byte[] data, int maxSide = 1024)
         {
             using (var decoded = SKBitmap.Decode(data))
@@ -92,44 +105,149 @@ namespace GameArtManager.Core
                 if (decoded == null)
                     throw new InvalidDataException("Unsupported or corrupt image data");
 
-                if (decoded.Width == decoded.Height)
-                    return ConvertToPng(data, maxSide);
+                var w = decoded.Width;
+                var h = decoded.Height;
+                var px = decoded.Pixels; // unpremultiplied BGRA, row-major
 
-                var side = Math.Min(maxSide, Math.Max(decoded.Width, decoded.Height));
-                using (var surface = SKSurface.Create(new SKImageInfo(side, side)))
+                // 1. bounding box of visible content + average colour / opaque share inside it
+                int left = w, top = h, right = -1, bottom = -1;
+                for (var y = 0; y < h; y++)
                 {
-                    var canvas = surface.Canvas;
-                    canvas.Clear(SKColors.Transparent);
-
-                    // background: zoomed-to-fill copy, blurred, so bars read as ambience
-                    var fillScale = (float)side / Math.Min(decoded.Width, decoded.Height);
-                    var fillW = (int)(decoded.Width * fillScale);
-                    var fillH = (int)(decoded.Height * fillScale);
-                    using (var zoomed = decoded.Resize(new SKImageInfo(Math.Max(1, fillW), Math.Max(1, fillH)), SKFilterQuality.Medium))
-                    using (var bgImage = SKImage.FromBitmap(zoomed))
-                    using (var paint = new SKPaint { ImageFilter = SKImageFilter.CreateBlur(side * 0.05f, side * 0.05f) })
+                    var row = y * w;
+                    for (var x = 0; x < w; x++)
                     {
-                        canvas.DrawImage(bgImage, (side - fillW) / 2f, (side - fillH) / 2f, paint);
-                    }
-
-                    // foreground: the art itself, fit fully inside the square
-                    var fitScale = (float)side / Math.Max(decoded.Width, decoded.Height);
-                    var fitW = (int)(decoded.Width * fitScale);
-                    var fitH = (int)(decoded.Height * fitScale);
-                    using (var fitted = decoded.Resize(new SKImageInfo(Math.Max(1, fitW), Math.Max(1, fitH)), SKFilterQuality.High))
-                    using (var fgImage = SKImage.FromBitmap(fitted))
-                    {
-                        canvas.DrawImage(fgImage, (side - fitW) / 2f, (side - fitH) / 2f);
-                    }
-
-                    using (var snapshot = surface.Snapshot())
-                    using (var encoded = snapshot.Encode(SKEncodedImageFormat.Png, 90))
-                    using (var stream = new MemoryStream())
-                    {
-                        encoded.SaveTo(stream);
-                        return stream.ToArray();
+                        if (px[row + x].Alpha < VisibleAlpha) continue;
+                        if (x < left) left = x;
+                        if (x > right) right = x;
+                        if (y < top) top = y;
+                        if (y > bottom) bottom = y;
                     }
                 }
+                if (right < 0)
+                    throw new InvalidDataException("Image is fully transparent");
+
+                double sumR = 0, sumG = 0, sumB = 0, sumA = 0;
+                long opaque = 0;
+                for (var y = top; y <= bottom; y++)
+                {
+                    var row = y * w;
+                    for (var x = left; x <= right; x++)
+                    {
+                        var c = px[row + x];
+                        if (c.Alpha >= OpaqueAlpha) opaque++;
+                        var a = c.Alpha / 255.0;
+                        sumR += c.Red * a; sumG += c.Green * a; sumB += c.Blue * a; sumA += a;
+                    }
+                }
+                var avg = sumA > 0
+                    ? new SKColor((byte)(sumR / sumA), (byte)(sumG / sumA), (byte)(sumB / sumA))
+                    : SKColors.Black;
+                var boxW = right - left + 1;
+                var boxH = bottom - top + 1;
+                var opaqueShare = (double)opaque / ((long)boxW * boxH);
+
+                using (var image = SKImage.FromBitmap(decoded))
+                {
+                    if (opaqueShare >= 0.85)
+                    {
+                        // 2a. art fills its box: trim padding + crop past rounded corners
+                        var inset = CornerInset(px, w, left, top, right, bottom);
+                        var src = new SKRectI(left + inset, top + inset, right + 1 - inset, bottom + 1 - inset);
+                        return EncodePng(FullBleedTile(image, src, avg, maxSide));
+                    }
+
+                    // 2b. logo/icon on transparency: center it on a solid contrasting background
+                    return EncodePng(LogoTile(image, new SKRectI(left, top, right + 1, bottom + 1), avg, maxSide));
+                }
+            }
+        }
+
+        /// <summary>How far to crop inward so no corner keeps transparent pixels: walks each
+        /// corner's diagonal until it reaches solid art. Cropping by that distance on every
+        /// side clears a circular corner completely (the arc lies outside the cropped box).</summary>
+        private static int CornerInset(SKColor[] px, int w, int left, int top, int right, int bottom)
+        {
+            var limit = Math.Min(right - left, bottom - top) / 4; // never crop away more than a quarter
+            var inset = 0;
+            foreach (var (cx, cy, dx, dy) in new[]
+            {
+                (left, top, 1, 1), (right, top, -1, 1), (left, bottom, 1, -1), (right, bottom, -1, -1),
+            })
+            {
+                var k = 0;
+                while (k < limit && px[(cy + dy * k) * w + (cx + dx * k)].Alpha < OpaqueAlpha) k++;
+                if (k > inset) inset = k;
+            }
+            return inset == 0 ? 0 : Math.Min(limit, inset + 1); // +1 px for anti-aliased arc edges
+        }
+
+        /// <summary>Opaque square from (a crop of) full-bleed art; non-square sources are
+        /// fit over a blurred, zoomed copy of themselves.</summary>
+        private static SKImage FullBleedTile(SKImage image, SKRectI src, SKColor avg, int maxSide)
+        {
+            var side = Math.Min(maxSide, Math.Max(src.Width, src.Height));
+            using (var surface = SKSurface.Create(new SKImageInfo(side, side, SKColorType.Rgba8888, SKAlphaType.Premul)))
+            using (var paint = new SKPaint { FilterQuality = SKFilterQuality.High, IsAntialias = true })
+            {
+                var canvas = surface.Canvas;
+                canvas.Clear(avg); // opaque base: no pixel of the tile can stay transparent
+
+                if (src.Width != src.Height)
+                {
+                    // background: zoomed-to-fill copy, blurred, so bars read as ambience
+                    var fill = (float)side / Math.Min(src.Width, src.Height);
+                    var fillW = src.Width * fill;
+                    var fillH = src.Height * fill;
+                    using (var blur = new SKPaint { FilterQuality = SKFilterQuality.Medium, ImageFilter = SKImageFilter.CreateBlur(side * 0.05f, side * 0.05f) })
+                        canvas.DrawImage(image, src, SKRect.Create((side - fillW) / 2f, (side - fillH) / 2f, fillW, fillH), blur);
+                }
+
+                // foreground: the art itself, fit fully inside the square
+                var fit = (float)side / Math.Max(src.Width, src.Height);
+                var fitW = src.Width * fit;
+                var fitH = src.Height * fit;
+                canvas.DrawImage(image, src, SKRect.Create((side - fitW) / 2f, (side - fitH) / 2f, fitW, fitH), paint);
+                return surface.Snapshot();
+            }
+        }
+
+        /// <summary>Logo-only art centered with a margin on an opaque background whose
+        /// brightness contrasts with the logo (tinted by the logo's own colour).</summary>
+        private static SKImage LogoTile(SKImage image, SKRectI src, SKColor avg, int maxSide)
+        {
+            const float coverage = 0.72f; // share of the tile the logo may occupy
+            var side = Math.Min(maxSide, Math.Max(256, (int)(Math.Max(src.Width, src.Height) / coverage)));
+            var luminance = (0.2126 * avg.Red + 0.7152 * avg.Green + 0.0722 * avg.Blue) / 255.0;
+            var background = luminance > 0.55
+                ? Blend(avg, new SKColor(0x12, 0x15, 0x1C), 0.85)   // light logo -> dark tile
+                : Blend(avg, new SKColor(0xF2, 0xF2, 0xF2), 0.85);  // dark logo -> light tile
+
+            using (var surface = SKSurface.Create(new SKImageInfo(side, side, SKColorType.Rgba8888, SKAlphaType.Premul)))
+            using (var paint = new SKPaint { FilterQuality = SKFilterQuality.High, IsAntialias = true })
+            {
+                var canvas = surface.Canvas;
+                canvas.Clear(background);
+                var fit = side * coverage / Math.Max(src.Width, src.Height);
+                var fitW = src.Width * fit;
+                var fitH = src.Height * fit;
+                canvas.DrawImage(image, src, SKRect.Create((side - fitW) / 2f, (side - fitH) / 2f, fitW, fitH), paint);
+                return surface.Snapshot();
+            }
+        }
+
+        private static SKColor Blend(SKColor a, SKColor b, double towardB) => new SKColor(
+            (byte)(a.Red + (b.Red - a.Red) * towardB),
+            (byte)(a.Green + (b.Green - a.Green) * towardB),
+            (byte)(a.Blue + (b.Blue - a.Blue) * towardB));
+
+        private static byte[] EncodePng(SKImage tile)
+        {
+            using (tile)
+            using (var encoded = tile.Encode(SKEncodedImageFormat.Png, 90))
+            using (var stream = new MemoryStream())
+            {
+                encoded.SaveTo(stream);
+                return stream.ToArray();
             }
         }
 
@@ -171,8 +289,9 @@ namespace GameArtManager.Core
                         $"Could not read '{file.Name}': {streamEx.Message} / {pathEx.Message}", pathEx);
                 }
             }
-            // conversion errors (unsupported/corrupt image) surface as-is
-            return ConvertToPng(data, maxSide);
+            // conversion errors (unsupported/corrupt image) surface as-is; picked files
+            // get the same opaque square-tile treatment as SteamGridDB art
+            return ConvertToSquarePng(data, maxSide);
         }
     }
 }
