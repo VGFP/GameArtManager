@@ -184,23 +184,26 @@ namespace GameArtManager.Core
                 var folderPath = Path.Combine(Root, folderName);
                 if (platform == "bnet") continue;
 
+                string[] pngFiles;
+                try
+                {
+                    pngFiles = Directory.GetFiles(folderPath, "*.png");
+                }
+                catch (Exception ex)
+                {
+                    pngFiles = new string[0];
+                    LastScanNotes.Add($"folder '{folderName}': could not list images ({ex.Message})");
+                }
+
                 // 1. manifest entries
                 var manifestPath = FindManifest(folderPath, folderName);
                 if (manifestPath != null)
-                    AddManifestEntries(entries, folderName, ParseManifest(manifestPath));
+                    AddManifestEntries(entries, folderName, ParseManifest(manifestPath), pngFiles);
 
                 // 2. filename-only entries (manifest missing/stale)
                 var manifestCount = entries.Values.Count(e => e.FromManifest &&
                     e.FullId.StartsWith(platform + ":", StringComparison.Ordinal));
-                var fileCount = 0;
-                try
-                {
-                    fileCount = AddFilenameEntries(entries, folderName, Directory.GetFiles(folderPath, "*.png"));
-                }
-                catch (Exception ex)
-                {
-                    LastScanNotes.Add($"folder '{folderName}': could not list images ({ex.Message})");
-                }
+                var fileCount = AddFilenameEntries(entries, folderName, pngFiles);
                 LastScanNotes.Add($"folder '{folderName}' ({platform}): {manifestCount} manifest entries, {fileCount} image-only");
             }
 
@@ -250,22 +253,24 @@ namespace GameArtManager.Core
                 var folderPath = Path.Combine(Root, folderName);
                 if (platform == "bnet") continue;
 
+                var files = await BrokerFs.GetFilesAsync(folderPath);
+
                 // 1. manifest entries (expected name first, then any *.manifest match, ignore case)
                 var manifestText = await BrokerFs.ReadAllTextAsync(Path.Combine(folderPath, folderName + ".manifest"));
                 if (manifestText == null)
                 {
-                    var candidate = (await BrokerFs.GetFilesAsync(folderPath)).FirstOrDefault(f =>
+                    var candidate = files.FirstOrDefault(f =>
                         Path.GetFileName(f).Equals(folderName + ".manifest", StringComparison.OrdinalIgnoreCase));
                     if (candidate != null)
                         manifestText = await BrokerFs.ReadAllTextAsync(candidate);
                 }
                 if (manifestText != null)
-                    AddManifestEntries(entries, folderName, ParseManifestText(manifestText));
+                    AddManifestEntries(entries, folderName, ParseManifestText(manifestText), files);
 
                 // 2. filename-only entries (manifest missing/stale)
                 var manifestCount = entries.Values.Count(e => e.FromManifest &&
                     e.FullId.StartsWith(platform + ":", StringComparison.Ordinal));
-                var fileCount = AddFilenameEntries(entries, folderName, await BrokerFs.GetFilesAsync(folderPath));
+                var fileCount = AddFilenameEntries(entries, folderName, files);
                 LastScanNotes.Add($"folder '{folderName}' ({platform}): {manifestCount} manifest entries, {fileCount} image-only (broker)");
             }
 
@@ -283,8 +288,10 @@ namespace GameArtManager.Core
 
         /// <summary>Manifest entries -> GameEntry objects (shared by both scan paths).</summary>
         private void AddManifestEntries(Dictionary<string, GameEntry> entries, string folderName,
-            Dictionary<string, Newtonsoft.Json.Linq.JObject> manifest)
+            Dictionary<string, Newtonsoft.Json.Linq.JObject> manifest, IEnumerable<string> folderFiles)
         {
+            var images = IndexImages(folderName, folderFiles);
+            var versioned = images.Values.Any(i => i.Version > 0);
             foreach (var pair in manifest)
             {
                 var fullId = pair.Key;
@@ -305,11 +312,43 @@ namespace GameArtManager.Core
                     ExecutableName = (string)raw["executableName"],
                 };
                 var imagePath = (string)raw["imagePath"];
-                entry.ImagePath = !string.IsNullOrEmpty(imagePath)
-                    ? imagePath
-                    : ImagePathFor(folderName, entry);
+                if (images.TryGetValue(fullId, out var image))
+                    entry.ImagePath = image.Path;                 // the file the Xbox app uses now
+                else if (!string.IsNullOrEmpty(imagePath))
+                    entry.ImagePath = imagePath;
+                else
+                    entry.ImagePath = ImagePathFor(folderName, entry, versioned);
                 entries[fullId] = entry;
             }
+        }
+
+        private struct CachedImage
+        {
+            public string Path;
+            public int Version; // 0 = legacy "<prefix>_<id>.png", N = "<prefix>_<id>_vN.png"
+        }
+
+        /// <summary>Maps "prefix:id" -> the newest cached image for that game. The Xbox app
+        /// (Dec 2026 update) names art "<prefix>_<id>_v2.png"; older builds used "<prefix>_<id>.png".</summary>
+        private static Dictionary<string, CachedImage> IndexImages(string folderName, IEnumerable<string> files)
+        {
+            var result = new Dictionary<string, CachedImage>();
+            var folderPrefix = folderName.ToLowerInvariant().Replace("customlibrarymanagement", "custom");
+            foreach (var file in files)
+            {
+                if (!file.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) continue;
+                var m = Regex.Match(Path.GetFileName(file), @"^([A-Za-z]+)_(.+?)(?:_v(\d+))?\.png$", RegexOptions.IgnoreCase);
+                if (!m.Success) continue;
+                var prefix = m.Groups[1].Value.ToLowerInvariant();
+                if (prefix != folderPrefix) continue;
+                if (prefix != "steam" && prefix != "gog" && prefix != "epic" && prefix != "ubi" && prefix != "ea" && prefix != "custom") continue;
+
+                var fullId = $"{prefix}:{m.Groups[2].Value}";
+                var version = m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0;
+                if (!result.TryGetValue(fullId, out var existing) || version > existing.Version)
+                    result[fullId] = new CachedImage { Path = file, Version = version };
+            }
+            return result;
         }
 
         /// <summary>Filename-only entries -> GameEntry objects (shared by both scan paths;
@@ -317,26 +356,19 @@ namespace GameArtManager.Core
         private static int AddFilenameEntries(Dictionary<string, GameEntry> entries, string folderName, IEnumerable<string> files)
         {
             var fileCount = 0;
-            foreach (var file in files)
+            foreach (var pair in IndexImages(folderName, files))
             {
-                if (!file.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) continue;
-                var filename = Path.GetFileName(file);
-                var m = Regex.Match(filename, @"^([A-Za-z]+)_(.+)\.png$");
-                if (!m.Success) continue;
-                var prefix = m.Groups[1].Value.ToLowerInvariant();
-                if (prefix != folderName.ToLowerInvariant().Replace("customlibrarymanagement", "custom")) continue;
-                if (prefix != "steam" && prefix != "gog" && prefix != "epic" && prefix != "ubi" && prefix != "ea" && prefix != "custom") continue;
-
-                var fullId = $"{prefix}:{m.Groups[2].Value}";
+                var fullId = pair.Key;
                 if (entries.ContainsKey(fullId)) continue;
 
+                var sep = fullId.IndexOf(':');
                 entries[fullId] = new GameEntry
                 {
-                    Platform = prefix,
-                    ExternalId = m.Groups[2].Value,
+                    Platform = fullId.Substring(0, sep),
+                    ExternalId = fullId.Substring(sep + 1),
                     FullId = fullId,
                     CacheKey = fullId,
-                    ImagePath = file,
+                    ImagePath = pair.Value.Path,
                     FromFilename = true,
                 };
                 fileCount++;
@@ -360,9 +392,11 @@ namespace GameArtManager.Core
             }
         }
 
-        private string ImagePathFor(string folderName, GameEntry entry)
+        /// <summary>Path for a game that has no cached image yet: follows the naming
+        /// scheme the folder already uses (versioned "_v2" or legacy).</summary>
+        private string ImagePathFor(string folderName, GameEntry entry, bool versioned)
         {
-            return Path.Combine(Root, folderName, entry.FullId.Replace(":", "_") + ".png");
+            return Path.Combine(Root, folderName, entry.FullId.Replace(":", "_") + (versioned ? "_v2.png" : ".png"));
         }
 
         private static bool HasSibling(GameEntry entry, string suffix)
